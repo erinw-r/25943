@@ -7,7 +7,7 @@ client: client.c
 	gcc -Wall -Wextra -Wpedantic -g client.c -o client -lsocket -lnsl
 
 run: all
-	./server & sleep 1; ./client "Hello, Mixed Case TeXt!"; wait
+	./server & sleep 1; ./client; wait
 
 clean:
 	rm -f server client socket30
