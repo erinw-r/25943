@@ -1,4 +1,3 @@
-/* 9.c — создание подпроцесса с cat(1) длинного файла */
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -31,7 +30,6 @@ int main(int argc, char *argv[])
             printf("Эта строка выводится сразу, cat работает параллельно\n");
 
             if (waitpid(pid, &status, 0) == -1) {
-                perror("waitpid");
                 exit(EXIT_FAILURE);
             }
 
