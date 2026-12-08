@@ -1,146 +1,143 @@
-/* server.c — сервер: несколько клиентов через Unix domain socket,
-   мультиплексирование через select(3C). Текст -> верхний регистр -> stdout */
+#include <ctype.h>
+#include <errno.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <ctype.h>
-#include <errno.h>
-#include <signal.h>
-#include <unistd.h>
-#include <sys/types.h>
 #include <sys/socket.h>
+#include <sys/types.h>
 #include <sys/un.h>
-#include <sys/select.h>
+#include <unistd.h>
 
-#define SOCKET_PATH "./socket31"
+#define SOCKET_PATH "/tmp/uds_31_a.khlynovskaja.sock"
+#define MAX_CLIENTS 64
+#define BUF_SIZE 1
 
-static volatile sig_atomic_t stop_flag = 0;
+static volatile sig_atomic_t running = 1;
 
-static void on_signal(int sig)
-{
+static void handle_sigint(int sig) {
     (void)sig;
-    stop_flag = 1;
+    running = 0;
 }
 
-int main(void)
-{
-    int listen_fd;
-    int clients[FD_SETSIZE];        /* активные клиентские сокеты */
-    int i;
+static void to_upper_and_print(char *buf, ssize_t len) {
+    for (ssize_t i = 0; i < len; i++) {
+        buf[i] = (char)toupper((unsigned char)buf[i]);
+    }
+    ssize_t written = 0;
+    while (written < len) {
+        ssize_t n = write(STDOUT_FILENO, buf + written, (size_t)(len - written));
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        written += n;
+    }
+}
 
-    struct sockaddr_un addr;
+int main(void) {
+    signal(SIGTTOU, SIG_IGN);
+
     struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = handle_sigint;
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
 
-    listen_fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    int listen_fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (listen_fd == -1) {
         perror("socket");
-        exit(EXIT_FAILURE);
+        return EXIT_FAILURE;
     }
 
-    unlink(SOCKET_PATH);            /* убрать файл от прошлого запуска */
+    unlink(SOCKET_PATH);
 
+    struct sockaddr_un addr;
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
     strncpy(addr.sun_path, SOCKET_PATH, sizeof(addr.sun_path) - 1);
 
     if (bind(listen_fd, (struct sockaddr *)&addr, sizeof(addr)) == -1) {
         perror("bind");
-        exit(EXIT_FAILURE);
+        close(listen_fd);
+        return EXIT_FAILURE;
     }
-    if (listen(listen_fd, 5) == -1) {
+
+    if (listen(listen_fd, 16) == -1) {
         perror("listen");
-        exit(EXIT_FAILURE);
+        close(listen_fd);
+        unlink(SOCKET_PATH);
+        return EXIT_FAILURE;
     }
 
-    /* Аккуратное завершение по Ctrl-C / kill */
-    memset(&sa, 0, sizeof(sa));
-    sa.sa_handler = on_signal;
-    sigemptyset(&sa.sa_mask);
-    sigaction(SIGINT, &sa, NULL);
-    sigaction(SIGTERM, &sa, NULL);
+    struct pollfd fds[MAX_CLIENTS + 1];
+    fds[0].fd = listen_fd;
+    fds[0].events = POLLIN;
+    for (int i = 1; i <= MAX_CLIENTS; i++) {
+        fds[i].fd = -1;
+        fds[i].events = POLLIN;
+    }
 
-    for (i = 0; i < FD_SETSIZE; i++)
-        clients[i] = -1;
+    char buf[BUF_SIZE];
 
-    printf("Сервер: слушаю %s, жду клиентов (Ctrl-C для выхода).\n",
-           SOCKET_PATH);
-    fflush(stdout);
-
-    while (!stop_flag) {
-        fd_set rfds;
-        int maxfd = listen_fd;
-        int rc;
-
-        /* Собираем набор: слушающий сокет + все клиенты */
-        FD_ZERO(&rfds);
-        FD_SET(listen_fd, &rfds);
-        for (i = 0; i < FD_SETSIZE; i++) {
-            if (clients[i] != -1) {
-                FD_SET(clients[i], &rfds);
-                if (clients[i] > maxfd)
-                    maxfd = clients[i];
-            }
-        }
-
-        rc = select(maxfd + 1, &rfds, NULL, NULL, NULL);
-        if (rc == -1) {
-            if (errno == EINTR)     /* проснулись по сигналу */
+    while (running) {
+        int ready = poll(fds, MAX_CLIENTS + 1, -1);
+        if (ready < 0) {
+            if (errno == EINTR) {
                 continue;
-            perror("select");
+            }
+            perror("poll");
             break;
         }
 
-        /* Новое подключение */
-        if (FD_ISSET(listen_fd, &rfds)) {
-            int conn_fd = accept(listen_fd, NULL, NULL);
-            if (conn_fd == -1) {
-                perror("accept");
-            } else {
-                for (i = 0; i < FD_SETSIZE; i++) {
-                    if (clients[i] == -1) {
-                        clients[i] = conn_fd;
+        if (fds[0].revents & POLLIN) {
+            int client_fd = accept(listen_fd, NULL, NULL);
+            if (client_fd >= 0) {
+                bool placed = false;
+                for (int i = 1; i <= MAX_CLIENTS; i++) {
+                    if (fds[i].fd == -1) {
+                        fds[i].fd = client_fd;
+                        fds[i].events = POLLIN;
+                        placed = true;
                         break;
                     }
                 }
-                if (i == FD_SETSIZE) {
-                    fprintf(stderr, "Сервер: слишком много клиентов\n");
-                    close(conn_fd);
-                } else {
-                    printf("Сервер: клиент подключился (fd=%d)\n", conn_fd);
-                    fflush(stdout);
+                if (!placed) {
+                    close(client_fd);
                 }
+            } else if (errno != EINTR) {
+                perror("accept");
             }
         }
 
-        /* Данные от уже подключённых клиентов */
-        for (i = 0; i < FD_SETSIZE; i++) {
-            char buf[256];
-            ssize_t n, j;
-            int fd;
-
-            if (clients[i] == -1 || !FD_ISSET(clients[i], &rfds))
+        for (int i = 1; i <= MAX_CLIENTS; i++) {
+            if (fds[i].fd == -1) {
                 continue;
-
-            fd = clients[i];
-            n = read(fd, buf, sizeof(buf));
-            if (n <= 0) {           /* клиент разорвал соединение */
-                printf("Сервер: клиент отключился (fd=%d)\n", fd);
-                fflush(stdout);
-                close(fd);
-                clients[i] = -1;
-            } else {
-                for (j = 0; j < n; j++)
-                    buf[j] = (char)toupper((unsigned char)buf[j]);
-                write(STDOUT_FILENO, buf, (size_t)n);
+            }
+            if (fds[i].revents & (POLLIN | POLLHUP | POLLERR)) {
+                ssize_t n = read(fds[i].fd, buf, sizeof(buf));
+                if (n > 0) {
+                    to_upper_and_print(buf, n);
+                } else {
+                    if (n < 0 && errno == EINTR) {
+                        continue;
+                    }
+                    close(fds[i].fd);
+                    fds[i].fd = -1;
+                }
             }
         }
     }
 
-    printf("\nСервер: завершение.\n");
-    for (i = 0; i < FD_SETSIZE; i++)
-        if (clients[i] != -1)
-            close(clients[i]);
-    close(listen_fd);
+    for (int i = 0; i <= MAX_CLIENTS; i++) {
+        if (fds[i].fd != -1) {
+            close(fds[i].fd);
+        }
+    }
     unlink(SOCKET_PATH);
     return EXIT_SUCCESS;
 }
