@@ -1,17 +1,16 @@
-cat > Makefile <<'EOF'
 CC = gcc
 CFLAGS = -Wall -Wextra -std=c11
+LDLIBS = -lsocket
 
 all: server client
 
 server: server.c
-	gcc -Wall -Wextra -std=c11 server.c -o server -lsocket
+	$(CC) $(CFLAGS) -o $@ $< $(LDLIBS)
 
 client: client.c
-	gcc -Wall -Wextra -std=c11 client.c -o client -lsocket
+	$(CC) $(CFLAGS) -o $@ $< $(LDLIBS)
 
 clean:
 	rm -f server client
 
 .PHONY: all clean
-EOF
